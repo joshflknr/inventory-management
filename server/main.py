@@ -1,7 +1,8 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from datetime import date, timedelta
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
 
 app = FastAPI(title="Factory Inventory Management System")
@@ -13,6 +14,17 @@ QUARTER_MAP = {
     'Q3-2025': ['2025-07', '2025-08', '2025-09'],
     'Q4-2025': ['2025-10', '2025-11', '2025-12']
 }
+
+# Lead times (days) per warehouse for supplier restocking shipments
+WAREHOUSE_LEAD_TIMES = {
+    "San Francisco": 3,
+    "London": 7,
+    "Tokyo": 10,
+}
+DEFAULT_LEAD_TIME = 7
+
+# In-memory store for submitted restocking POs. Resets on server restart, like the rest of the mock data.
+submitted_restocking_orders: list = []
 
 def filter_by_month(items: list, month: Optional[str]) -> list:
     """Filter items by month/quarter based on order_date field"""
@@ -119,6 +131,49 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockingRecommendation(BaseModel):
+    sku: str
+    name: str
+    category: str
+    warehouse: str
+    quantity_on_hand: int
+    reorder_point: int
+    target_stock: int
+    suggested_quantity: int
+    unit_cost: float
+    line_total: float
+    tier: int  # 1 = below reorder point (urgent); 2 = proactive top-up
+    trend: Optional[str] = None  # increasing | stable | decreasing (when SKU appears in demand forecast)
+
+class RestockingRecommendationsResponse(BaseModel):
+    budget: float
+    total_cost: float
+    remaining: float
+    items: List[RestockingRecommendation]
+
+class RestockingOrderItem(BaseModel):
+    sku: str
+    name: str
+    category: str
+    warehouse: str
+    quantity: int = Field(gt=0)
+    unit_cost: float = Field(ge=0)
+    line_total: float = Field(ge=0)
+
+class SubmitRestockingOrderRequest(BaseModel):
+    items: List[RestockingOrderItem]
+
+class SubmittedRestockingOrder(BaseModel):
+    id: str
+    order_number: str
+    submitted_at: str
+    items: List[RestockingOrderItem]
+    total_value: float
+    primary_warehouse: str
+    lead_time_days: int
+    expected_delivery: str
+    status: str
 
 # API endpoints
 @app.get("/")
@@ -303,6 +358,116 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+def _compute_restocking_recommendations(budget: float) -> dict:
+    """Hybrid strategy: tier 1 (below reorder_point) first, then tier 2 (proactive top-up to 1.5x reorder).
+    Within each tier, priority = stock gap %, boosted by demand-forecast trend when the SKU matches."""
+    demand_by_sku = {d["item_sku"]: d for d in demand_forecasts}
+
+    candidates = []
+    for item in inventory_items:
+        qty = item["quantity_on_hand"]
+        reorder = item["reorder_point"]
+        # Target stock = 1.5x reorder point; items already above target aren't recommended
+        target = int(reorder * 1.5)
+        if qty >= target:
+            continue
+
+        suggested_qty = target - qty
+        line_total = round(suggested_qty * item["unit_cost"], 2)
+        tier = 1 if qty < reorder else 2
+
+        # Gap as fraction of target — bigger gap = higher priority
+        priority = (target - qty) / target if target > 0 else 0
+        forecast = demand_by_sku.get(item["sku"])
+        trend = forecast["trend"] if forecast else None
+        # Forecast trend nudges priority: rising demand bumps up, falling demand deprioritizes
+        if trend == "increasing":
+            priority *= 1.25
+        elif trend == "decreasing":
+            priority *= 0.85
+
+        candidates.append({
+            "sku": item["sku"],
+            "name": item["name"],
+            "category": item["category"],
+            "warehouse": item["warehouse"],
+            "quantity_on_hand": qty,
+            "reorder_point": reorder,
+            "target_stock": target,
+            "suggested_quantity": suggested_qty,
+            "unit_cost": item["unit_cost"],
+            "line_total": line_total,
+            "tier": tier,
+            "trend": trend,
+            "_priority": priority,
+        })
+
+    # Tier 1 before tier 2; within tier, higher priority first
+    candidates.sort(key=lambda c: (c["tier"], -c["_priority"]))
+
+    selected = []
+    spent = 0.0
+    # Greedy fill: take items in priority order until adding the next one would exceed budget
+    for c in candidates:
+        if spent + c["line_total"] <= budget:
+            selected.append({k: v for k, v in c.items() if not k.startswith("_")})
+            spent += c["line_total"]
+
+    return {
+        "budget": round(budget, 2),
+        "total_cost": round(spent, 2),
+        "remaining": round(budget - spent, 2),
+        "items": selected,
+    }
+
+
+@app.get("/api/restocking/recommendations", response_model=RestockingRecommendationsResponse)
+def get_restocking_recommendations(budget: float = 50000.0):
+    """Recommend inventory items to restock within the given budget using a hybrid urgency + demand-trend strategy."""
+    if budget < 0:
+        raise HTTPException(status_code=400, detail="Budget must be non-negative")
+    return _compute_restocking_recommendations(budget)
+
+
+@app.post("/api/restocking/orders", response_model=SubmittedRestockingOrder)
+def submit_restocking_order(req: SubmitRestockingOrderRequest):
+    """Submit a restocking purchase order. Lead time is the longest warehouse lead time across the order."""
+    if not req.items:
+        raise HTTPException(status_code=400, detail="Order must contain at least one item")
+
+    warehouses = {item.warehouse for item in req.items}
+    lead_time = max(WAREHOUSE_LEAD_TIMES.get(w, DEFAULT_LEAD_TIME) for w in warehouses)
+    # Primary warehouse = the one with the largest dollar share of the order
+    primary_warehouse = max(
+        warehouses,
+        key=lambda w: sum(i.line_total for i in req.items if i.warehouse == w),
+    )
+
+    today = date.today()
+    expected = today + timedelta(days=lead_time)
+    next_num = len(submitted_restocking_orders) + 1
+
+    order = {
+        "id": f"PO-{next_num:04d}",
+        "order_number": f"PO-{today.year}-{next_num:04d}",
+        "submitted_at": today.isoformat(),
+        "items": [item.model_dump() for item in req.items],
+        "total_value": round(sum(i.line_total for i in req.items), 2),
+        "primary_warehouse": primary_warehouse,
+        "lead_time_days": lead_time,
+        "expected_delivery": expected.isoformat(),
+        "status": "Submitted",
+    }
+    submitted_restocking_orders.append(order)
+    return order
+
+
+@app.get("/api/restocking/orders", response_model=List[SubmittedRestockingOrder])
+def list_submitted_restocking_orders():
+    """Return all submitted restocking POs, newest first."""
+    return list(reversed(submitted_restocking_orders))
+
 
 if __name__ == "__main__":
     import uvicorn
